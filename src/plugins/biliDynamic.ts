@@ -104,41 +104,6 @@ async function dynamicPush(
     imageKey: string,
     imageBuffer: Buffer,
 ) {
-    // if (pushInfo.type == MessageType.GROUP) {
-    //     let retryTimes = 3;
-    //     while (retryTimes--) {
-    //         // debugger;
-
-    //         if (!devEnv && (await redis.hExists(`biliMessage:idPushed:${dynamicId}`, pushInfo.id)))
-    //             return;
-
-    //         // await (
-    //         //     await import('../plugins/interaction')
-    //         // )
-    //         //     .sendToGroupHandler(`dynamicPush`, `${pushInfo.id},${imageKey}`, pushInfo.id)
-    //         //     .then((text) => {
-    //         //         if (devEnv) log.debug('get结果: ', imageKey, text);
-    //         //     })
-    //         //     .catch(async (err) => {
-    //         //         log.error(err);
-    //         //         return await mailerError({ dynamicId }, new Error(strFormat(err))).catch(
-    //         //             (err) => log.error(err),
-    //         //         );
-    //         //     });
-
-    //         if (devEnv) {
-    //             log.debug(dynamicId, pushInfo);
-    //             break;
-    //         } else await sleep(10 * 1000);
-    //     }
-    //     return;
-    // }
-
-    // const userCard = await getUserCard(item.modules.module_author.mid.toString());
-    // const userName = item.modules.module_author.name;
-    // if (typeof userName != 'string')
-    //     throw new Error(`unknow userName, cardData: ${JSON.stringify(userCard)}`);
-
     const openId = Object.entries(config.bots[botType].groupMap).find(
         ([, realId]) => realId == pushInfo.id,
     )?.[0];
@@ -171,7 +136,7 @@ async function dynamicPush(
     await msg.sendMarkdown({
         // imageUrl: imageUrl,
         content:
-            `${devEnv ? 'dev ' : ''}${item.modules.module_author.name} 更新了一条动态\n` +
+            `${devEnv ? 'dev ' : ''}${item?.modules?.module_author?.name || '<未知>'} 更新了一条动态\n` +
             `[🔗https://t.bilibili.com/${item.id_str}](https://t.bilibili.com/${item.id_str})\n` +
             `![gui #${imgWidth}px #${imgHeight}px](${imageUrl})`,
         ref: false,
@@ -213,18 +178,74 @@ export async function getUserCard(userId: string): Promise<BiliUserCard.Root> {
     }).then((res) => res.data);
 }
 
+/** 获取 cookie 过期时间（秒）；SESSDATA 的值内嵌过期时间，无法判断时视为有效 */
+function getCookieExpires(cookie: puppeteer.Cookie): number {
+    if (cookie.expires && cookie.expires > 0) return cookie.expires;
+    if (cookie.name === 'SESSDATA') {
+        try {
+            const expires = Number(decodeURIComponent(cookie.value).split(',')[1]);
+            if (Number.isFinite(expires) && expires > 0) return expires;
+        } catch {}
+    }
+    return Infinity;
+}
+
+/** 剔除过期 cookie；某域 SESSDATA 已过期时，同时丢弃该域残留的 bili_jct */
+function filterValidBiliCookies(cookies: puppeteer.Cookie[]): puppeteer.Cookie[] {
+    const now = Date.now() / 1000;
+    const expiredSessDomains = new Set(
+        cookies
+            .filter((v) => v.name === 'SESSDATA' && getCookieExpires(v) <= now)
+            .map((v) => v.domain),
+    );
+    return cookies.filter(
+        (v) =>
+            getCookieExpires(v) > now &&
+            !(expiredSessDomains.has(v.domain) && ['SESSDATA', 'bili_jct'].includes(v.name)),
+    );
+}
+
 //参考: https://github.com/SocialSisterYi/bilibili-API-collect/issues/686
 export async function getCookie(): Promise<string> {
     await initBrowser();
 
-    const cookies = await browser.cookies();
+    // 同名 cookie 会同时存在于 .bilibili.com / .bilibili.cn 等多个域，
+    // 必须去重并剔除过期项，否则请求头会出现多个 SESSDATA，B 站取最后一个导致 -101
+    const cookies = filterValidBiliCookies(await browser.cookies()).filter((v) =>
+        ['SESSDATA', 'bili_jct'].includes(v.name),
+    );
+    const domainWeight = (domain: string) => {
+        if (domain === '.bilibili.com' || domain === 'bilibili.com') return 3;
+        if (domain.endsWith('bilibili.com')) return 2;
+        if (domain.endsWith('bilibili.cn')) return 1;
+        return 0;
+    };
+    const pick = (name: string) =>
+        cookies
+            .filter((v) => v.name === name)
+            .sort(
+                (a, b) =>
+                    domainWeight(b.domain) - domainWeight(a.domain) ||
+                    getCookieExpires(b) - getCookieExpires(a),
+            )[0];
 
-    const biliCookie = cookies
-        .filter((v) => ['SESSDATA', 'bili_jct'].includes(v.name))
-        .map((v) => `${v.name}=${v.value}`)
-        .join('; ');
-    if (!biliCookie) throw 'cookie关键参数 SESSDATA 或 bili_jct 未找到';
-    return biliCookie;
+    const sessdata = pick('SESSDATA');
+    if (!sessdata) throw 'cookie关键参数 SESSDATA 未找到或已过期';
+    // bili_jct 优先与 SESSDATA 同域，避免混用不同登录态的 cookie
+    const biliJct =
+        cookies.find((v) => v.name === 'bili_jct' && v.domain === sessdata.domain) ??
+        pick('bili_jct');
+    if (!biliJct) throw 'cookie关键参数 bili_jct 未找到';
+
+    if (devEnv) {
+        const expires = getCookieExpires(sessdata);
+        log.debug(
+            `getCookie: SESSDATA@${sessdata.domain}, expires=${
+                Number.isFinite(expires) ? new Date(expires * 1000).toISOString() : 'unknown'
+            }`,
+        );
+    }
+    return `SESSDATA=${sessdata.value}; bili_jct=${biliJct.value}`;
 }
 
 /**
@@ -246,19 +267,15 @@ export async function biliDynamicByid(msg: IMessageGROUP | IMessageC2C) {
     await cosPutObject({ Key: `biliDynamic/${imageKey}`, Body: imageBuffer });
     if (devEnv) log.debug(`${config.imagesOut}/bili-${imageKey}`);
 
-    await (
-        await import('../plugins/interaction')
-    )
-        .sendToGroupHandler(`dynamicPush`, `${874688335},${imageKey}`, '874688335')
-        .then((text) => {
-            if (devEnv) log.debug('get结果: ', imageKey, text);
-        })
-        .catch(async (err) => {
-            log.error(err);
-            return await mailerError({ dynamicId }, new Error(strFormat(err))).catch((err) =>
-                log.error(err),
-            );
-        });
+    const dynamicPushList: DynamicPushList.Root = (await import(dynamicPushFilePath)).pushList;
+    const pushInfo: DynamicPushList.PushInfo = {
+        id: '874688335',
+        name: '测试群',
+        type: MessageType.GROUP,
+        enable: true,
+    };
+    const item: BiliDynamic.Item = { id_str: dynamicId } as any;
+    await dynamicPush(dynamicId, pushInfo, item, imageKey, imageBuffer);
 
     // const imageUrl = cosUrl(
     //     `biliDynamic/${imageKey}`,
@@ -304,7 +321,7 @@ async function screenshot(
             `#app > div > m-open-app.m-open-app.card-wrap > div > div.dyn-header > div.dyn-header__right > div`,
         ); // 删除关注按钮
 
-        document.querySelector(`${r}.opus-nav`)?.remove(); //删除nav
+        document.querySelector('.opus-nav')?.remove(); //删除nav
         document.querySelector(`${r}.m-navbar`)?.remove(); //删除nav
         document.querySelector(`${r}.openapp-dialog.large`)?.remove(); //删除阴影遮罩
         document.querySelector(`${r}.v-switcher.v-switcher--fluid`)?.remove(); //删除"评论"
@@ -340,7 +357,16 @@ async function screenshot(
         document.getElementsByClassName('m-fixed-openapp')?.[0]?.remove();
         document.getElementsByClassName('openapp-dialog')?.[0]?.remove();
         document.getElementsByClassName('dyn-header__following')?.[0]?.remove();
+
+        document.querySelector<HTMLElement>('.opus-read-more')?.click();
+        setTimeout(() => {
+            document
+                .querySelector<HTMLElement>('div.v5-dialog__action.v5-dialog__action--left')
+                ?.click();
+        }, 1000 * 1);
+        // 点击打开app按钮，展开更多
     });
+    await sleep(1000 * 2); // 等待展开动画
     // debugger;
     const _ =
         (await page.$('.dyn-card')) ||
@@ -364,7 +390,7 @@ async function screenshot(
         clip: clip,
     });
     // debugger;
-    writeFileSync(browserCkFile, strFormat(await global.browser.cookies()));
+    writeFileSync(browserCkFile, strFormat(filterValidBiliCookies(await global.browser.cookies())));
     if (!devEnv) await page.close();
     return Buffer.from(b64, 'base64') || undefined;
 }
@@ -389,7 +415,9 @@ async function initBrowser() {
             protocolTimeout: 240000,
         });
 
-    const cookies: puppeteer.Cookie[] = JSON.parse(readFileSync(browserCkFile).toString() || '[]');
+    const cookies = filterValidBiliCookies(
+        JSON.parse(readFileSync(browserCkFile).toString() || '[]'),
+    );
     cookies.map((v) => delete v.sameSite);
     await browser.setCookie(...cookies);
 }
