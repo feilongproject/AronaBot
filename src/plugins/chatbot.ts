@@ -475,7 +475,7 @@ export async function chatbot(msg: IMessageGROUP): Promise<any> {
         }
         if (!res.content) return; // 空输出 → 静默
         log.debug('chatbot 回复原始正文:', res.content);
-        action = parseBotAction(res.content);
+        action = parseBotAction(res.content, cfg.structuredOutputMode);
     } catch (err) {
         log.error('chatbot dpsk failed', err);
         if (must.must)

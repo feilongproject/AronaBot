@@ -1,6 +1,7 @@
 import OpenAI from 'openai';
 import axios from 'axios';
 import sharp from 'sharp';
+import { jsonrepair, JSONRepairError } from 'jsonrepair';
 import {
     ChatCompletionCreateParamsNonStreaming,
     ChatCompletionMessageParam,
@@ -33,15 +34,46 @@ export function estimateTokens(text: string): number {
     return Math.ceil(cjk * 0.9 + other / 4);
 }
 
-/** 从模型输出中提取第一个 JSON 对象（兼容代码块/前后缀） */
-export function extractJson(text: string): unknown {
+/**
+ * jsonrepair 兜底：模型偶尔会输出缺失冒号和值的键（如 {"text","other":"x"}），
+ * jsonrepair 对此会抛 "Colon expected"；此时在报错位置补 ":null" 后重试。
+ */
+function repairJson(raw: string): string {
+    let text = raw;
+    for (let i = 0; i < 10; i++) {
+        try {
+            return jsonrepair(text);
+        } catch (err) {
+            if (!(err instanceof JSONRepairError) || !/^Colon expected/.test(err.message))
+                throw err;
+            const pos = err.position;
+            text = `${text.slice(0, pos)}:null${text.slice(pos)}`;
+        }
+    }
+    throw new Error('jsonrepair failed after 10 attempts');
+}
+
+/**
+ * 从模型输出中提取第一个 JSON 对象（兼容代码块/前后缀）。
+ * json_object 模式下模型可能输出不严格合法的 JSON，普通 parse 失败时用 jsonrepair 兜底。
+ */
+export function extractJson(text: string, mode?: StructuredOutputMode): unknown {
     const start = text.indexOf('{');
     const end = text.lastIndexOf('}');
     if (start < 0 || end <= start) return null;
+    const raw = text.slice(start, end + 1);
     try {
-        return JSON.parse(text.slice(start, end + 1));
+        return JSON.parse(raw);
     } catch {
-        return null;
+        if (mode !== 'json_object') return null;
+        try {
+            const repaired = repairJson(raw);
+            log.debug(`chatbot jsonrepair 修复非法 JSON 成功: ${repaired.slice(0, 200)}`);
+            return JSON.parse(repaired);
+        } catch (err) {
+            log.debug(`chatbot jsonrepair 修复失败: ${err instanceof Error ? err.message : err}`);
+            return null;
+        }
     }
 }
 
@@ -923,7 +955,10 @@ export async function visionSummarize(
         return null;
     }
     log.debug(`visionSummarize raw: ${raw}`);
-    const json = extractJson(raw) as { images?: VisionResult[] } | VisionResult | null;
+    const json = extractJson(raw, cfg.visionStructuredOutputMode) as
+        | { images?: VisionResult[] }
+        | VisionResult
+        | null;
     if (!json || typeof json !== 'object') return null;
     const list = (json as { images?: VisionResult[] }).images;
     if (Array.isArray(list)) {
@@ -987,8 +1022,8 @@ export interface BotAction {
 }
 
 /** 解析 dpsk 结构化动作；失败时整段文本降级为 text part */
-export function parseBotAction(content: string): BotAction {
-    const json = extractJson(content) as Partial<BotAction> | null;
+export function parseBotAction(content: string, mode?: StructuredOutputMode): BotAction {
+    const json = extractJson(content, mode) as Partial<BotAction> | null;
     if (json && typeof json === 'object' && Array.isArray(json.parts)) {
         const parts: BotActionPart[] = [];
         for (const p of json.parts) {
@@ -1106,7 +1141,7 @@ export async function muteIntentCheck(
                       : undefined,
         });
         const raw = completion.choices?.[0]?.message?.content || '';
-        const json = extractJson(raw) as Partial<MuteIntentResult> | null;
+        const json = extractJson(raw, mode) as Partial<MuteIntentResult> | null;
         if (!json || typeof json !== 'object' || typeof json.mute !== 'boolean') {
             log.warn(`chatbot 闭嘴 AI 审核返回无法解析: ${raw.slice(0, 120)}`);
             return null;

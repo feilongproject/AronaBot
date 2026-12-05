@@ -72,6 +72,7 @@
         "itertools": "^2.5.0",
         "js-base64": "^3.7.8",
         "json-bigint": "^1.0.0",
+        "jsonrepair": "^3.15.0",
         "koa": "^3.1.1",
         "koa-body": "^7.0.0",
         "lodash": "^4.17.21",
