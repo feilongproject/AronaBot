@@ -41,9 +41,10 @@ export async function translate(msg: IMessageGROUP) {
         .replace(`^<@[0-9A-F]+>`, '');
     log.debug('translateContent:', translateContent);
     if (!translateContent) return msg.sendMsgEx({ content: `请输入需要翻译的内容` });
-    await msg
+    const loadingMsg = await msg
         .sendMsgEx({ content: `正在翻译中，请稍后\n(使用模型: ${postData.model})` })
         .catch((err) => log.error(err));
+    if (!loadingMsg) return msg.sendMsgEx({ content: `发送失败，请稍后再试` });
 
     postData.messages.push({ role: 'user', content: translateContent });
 
@@ -58,6 +59,7 @@ export async function translate(msg: IMessageGROUP) {
     return msg
         .sendMarkdown({
             content: '返回结果:\n' + `\`\`\`text\n${text}\n\`\`\``,
+            deleteMsgId: loadingMsg.result.id,
         })
         .catch((err) => {
             log.error('Error sending message:', err);

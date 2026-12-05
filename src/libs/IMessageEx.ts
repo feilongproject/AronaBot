@@ -364,7 +364,27 @@ class IMessageChatCommon implements IntentMessage.MessageChatCommon {
         const ret = await callWithRetry(this._sendMsgEx, [options]);
         if (this.messageType == MessageType.GROUP)
             await recordGroupBotOutbound(options, ret.result).catch((err) => log.error(err));
+        await this._deleteMsgAfterSend(options, ret.result);
         return ret;
+    }
+
+    /** 消息确实发送成功后，删除 deleteMsgId 指定的历史消息 */
+    private async _deleteMsgAfterSend(
+        options: Partial<SendOption.Chat>,
+        result: { id?: string } | undefined,
+    ) {
+        if (!options.deleteMsgId || !result?.id) return;
+        await this._deleteMsg(options.sendToId, options.deleteMsgId).catch((err) =>
+            log.error('deleteMsgId 撤回失败', err),
+        );
+    }
+
+    /** 撤回群 / C2C 已发送的消息 */
+    private async _deleteMsg(sendToId: string | undefined, msgId: string) {
+        if (!sendToId) throw 'not has sendToId';
+        return this.messageType == MessageType.GROUP
+            ? client.groupApi.deleteMessage(sendToId, msgId)
+            : client.c2cApi.deleteMessage(sendToId, msgId);
     }
 
     private _sendMsgEx = async (options: Partial<SendOption.Chat>) => {
@@ -479,6 +499,7 @@ class IMessageChatCommon implements IntentMessage.MessageChatCommon {
             ]);
             if (this.messageType == MessageType.GROUP && ret?.result)
                 await recordGroupBotOutbound(options, ret.result).catch((err) => log.error(err));
+            await this._deleteMsgAfterSend(options, ret?.result);
             return ret;
         } catch (err) {
             // 降级走 sendMsgEx，出站记录由 sendMsgEx 自身完成
@@ -643,6 +664,8 @@ namespace SendOption {
         fileUrl?: string;
         fileData?: string;
         fileType?: 1 | 2 | 3; // 1 图片，2 视频，3 语音，4 文件（暂不开放）
+        /** 本次消息发送成功后，删除该 id 对应的已发送消息（通常为上一条 sendMsgEx / sendMarkdown 返回的 result.id） */
+        deleteMsgId?: string;
     }
 }
 
