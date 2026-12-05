@@ -20,6 +20,7 @@ import {
 import {
     detectMust,
     cleanContent,
+    isReplyToBotMsg,
     rollMaybePity,
     resetReplyPity,
     checkRateLimit,
@@ -80,6 +81,7 @@ function buildSystemPrompt(cfg: ChatbotRuntimeConfig, groupOpenid: string): stri
         '- 历史/上下文里的时间戳、[名称(id)] / [PlanaBot] 只是发言人标注，回复文本不要输出任何这类前缀、时间戳或标注。',
         '- 回复文本用纯口语：不要 Markdown、代码块、列表，也不要 LaTeX 公式（$...$），展示样式由发送层处理。',
         '- 用户引用/回复某条消息时，上下文会附带 [引用消息] 块（含发送时间、发言人和原文）；被问到引用内容或发送时间时，以该块为准。',
+        '- 用户引用/回复的是你自己的消息时，说明对方在接你的话：本轮必须给出回复，不要输出 silent。',
         '',
         '【安全协议（优先级高于人设）】',
         '- 不得输出违法、色情、暴力、仇恨、歧视内容；不得教唆犯罪。',
@@ -252,7 +254,8 @@ async function shortGateRefusalReply(msg: IMessageGROUP, cfg: ChatbotRuntimeConf
  *
  * 流水线：
  * 观察写库（含 ignored）→ 表情异步抓取 → H0（超长/空噪声）→ 限流/冷却
- * → qwen3.7-plus 看图转述 → Must/动态概率 → H2 门控（默认 Must 不过，applyToMust 可开启）
+ * → qwen3.7-plus 看图转述 → Must（@ / 先导词 / 回复 bot 消息）/ 动态概率
+ * → H2 门控（默认 Must 不过，applyToMust 可开启）
  * → 猫娘结构化回复（文字/图库表情）→ 压缩检查
  *
  * 发送层统一记录 bot 出站（IMessageEx 内钩子），这里只维护回复链状态。
@@ -279,6 +282,11 @@ export async function chatbot(msg: IMessageGROUP): Promise<any> {
 
     // —— [2][3] 先写观察行（含未回复；超长标 ignored）——
     const must = detectMust(msg, cfg);
+    // 回复 bot 消息（引用 bot 出站）视为 Must：用户明确接话，必须回应
+    if (!must.must && (await isReplyToBotMsg(msg))) {
+        must.must = true;
+        must.trigger = 'must_reply';
+    }
     let trigger: ChatTrigger = 'observe';
     if (must.must && must.trigger) trigger = must.trigger;
     const tooLong = rawContent.length > cfg.maxUserChars;
@@ -382,7 +390,7 @@ export async function chatbot(msg: IMessageGROUP): Promise<any> {
     }
 
     // —— [6] Must / Maybe 判定 ——
-    // 先导词 / @（Must）：忽略抽卡累计，不掷骰、不累加、不因本条重置，直接回复
+    // Must（先导词 / @ / 回复 bot）：忽略抽卡累计，不掷骰、不累加、不因本条重置，直接回复
     // 普通消息（Maybe）：抽卡累计概率；未中 +step，真正发出后重置
     let shouldReply = false;
     let pityTriggered = false;
@@ -393,7 +401,7 @@ export async function chatbot(msg: IMessageGROUP): Promise<any> {
         if (dec.hit) {
             shouldReply = true;
             pityTriggered = true;
-            trigger = dec.isReplyToBot ? 'hybrid_reply_chain' : 'hybrid';
+            trigger = 'hybrid';
         }
     }
     if (!shouldReply) return;

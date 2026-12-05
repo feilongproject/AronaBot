@@ -21,7 +21,7 @@
 | 能力       | 说明                                                                    |
 | ---------- | ----------------------------------------------------------------------- |
 | 读消息     | 观察群聊（含图），写入**群公共**上下文；**含未回复观察消息**            |
-| 选择不回复 | 静默合法；@ / 先导词强制回；普通 hybrid；**接话动态概率**               |
+| 选择不回复 | 静默合法；@ / 先导词 / 回复 bot 强制回；普通 hybrid                        |
 | 分析图片   | 收 `attachments`；**阿里云 `qwen3.7-plus`** 多模态理解/转述             |
 | 表情库     | **自动抓取群聊图片/表情包** → 摘要+标签入库 → 后续语义匹配发送          |
 | 发送图片   | 文字 / 图 / 图文；`IMessage*` + COS / `file_info`；从图库按摘要选合适图 |
@@ -38,7 +38,7 @@
 | 全量接收     | 白名单群**均需配置全量接收**；`enableFullReceiveGroups` 以 **openid** 为准（此前数字群号为错误配置，已改正）；实现期做启动校验告警，不再作为「能力降级」主路径                     |
 | 消息合法性   | **`isOffical` 废除**；不再作为准入/过滤/落库条件                                                                                                                                   |
 | 启停         | **全局 `ai.activeBot` 指定唯一宿主** + 顶层唯一一份 `ai.chatbot`（设置页切换宿主、编辑同一份参数）                                                                                 |
-| 触发 · Must  | **@ 本 bot** 或 **先导词** → **必须回复**；**忽略抽卡**（不掷骰、不累加、不重置累计）                                                                                              |
+| 触发 · Must  | **@ 本 bot**、**先导词** 或 **回复 bot 消息** → **必须回复**；**忽略抽卡**（不掷骰、不累加、不重置累计）                                                                         |
 | 先导词格式   | **`xxx[空格]`** 前缀：去 @ 后 `trim`，以 `先导词 + 至少一个空格` 开头才命中；`xxx` 为 `mustPrefixes`；示例：`星奈 今天天气怎么样`                                                  |
 | 触发 · Maybe | **抽卡累计**：初始 `replyProbability`（默认 0.0005），未中每条 `+replyProbabilityStep`（默认 0.0001），真正发出后重置；Must 不参与                                                 |
 | 决策         | **hybrid**；H2 风控采用**自部署 `Qwen3Guard-Stream-0.6B`**（最后配置，**Must 不使用门控**），输出 `noop` 必须记录（含上下文与用户信息）；AI 逻辑参照 **MumuBot / Muice / AstrBot** |
@@ -85,7 +85,7 @@
 | 观察写库            | 兜底进插件后 **先写观察再决策**；**bot 出站统一在发送层入库**（需与 `callWithRetry` 重试逻辑对应，避免重复/错记）                              |
 | 去重                | **统一按消息 id（msgId）** 唯一稀疏索引；不按 eventId / content hash 严格去重                           |
 | 存量清理范围        | **仅清理 `config/opts.ts`**（删 `^chat`）；eventRec / IMessageEx / schema 等暂时保持不变，**仅在相关位置加 `@deprecated` 注释**，不改结构/行为 |
-| 动态接话概率        | 需检测「回复 bot」；**出站 msgId 近 3 小时全量缓存 Redis**                                                                                     |
+| 回复 bot 判定       | **回复 bot 消息 → Must 必回**；`ref_msg_idx` 命中出站 msgId（Redis 3h，过期回查 chatContext）                                                  |
 | 先导词 `xxx + 空格` | 需规范化匹配与剥离                                                                                                                             |
 | Vision / 图库       | 已实现：`qwen3.7-plus` + **自动偷图入库（默认 pending 审核）** + 语义选图 + 设置页编辑摘要                                                                          |
 | noop / 风控         | H2 门控**最后配置**（自部署 `Qwen3Guard-Stream-0.6B`，**Must 不过门控**）；`noop` 必须记录（含上下文与用户信息）                               |
@@ -145,10 +145,11 @@
 
 ### 5.2 MustReply
 
-| 条件     | 匹配细节                                                                   |
-| -------- | -------------------------------------------------------------------------- |
-| @ 本 bot | `mentions.is_you`（全场景可用）                                            |
-| 先导词   | 去 `@` 后 `trim`，满足 **`^${prefix}\s+`**（**prefix 后必须有空格/空白**） |
+| 条件        | 匹配细节                                                                   |
+| ----------- | -------------------------------------------------------------------------- |
+| @ 本 bot    | `mentions.is_you`（全场景可用）                                            |
+| 先导词      | 去 `@` 后 `trim`，满足 **`^${prefix}\s+`**（**prefix 后必须有空格/空白**） |
+| 回复 bot 消息 | `message_scene.ext` 的 `ref_msg_idx` 命中 bot 出站 msgId（Redis 3h 缓存；过期回查 `chatContext` 的 `role=assistant` 行） |
 
 示例（`mustPrefixes: ["星奈", "plana"]`）：
 
@@ -164,28 +165,28 @@ Must：**跳过概率**；**Must 触发不使用 H2 门控**（见 5.4）；注�
 ### 5.3 动态概率（Maybe）
 
 ```
-effectiveP =
-  if isReplyToBot(msg):  replyToBotProbability   // 冻结 = 0.7
-  else:                  replyProbability        // 冻结 = 0.1
+effectiveP = replyProbability   // 冻结 = 0.1
 ```
+
+**回复 bot 消息已上移为 Must（必回）**，不再参与 Maybe 抽卡。
 
 **`isReplyToBot` 判定（按可用性优先级）：**
 
 1. 引用/回复消息：`message_scene.ext` 中 `ref_msg_idx` 关联 **bot 出站 msgId**；**出站 msgId 近 3 小时全部缓存 Redis**（TTL=3h，按群/消息 id 索引），Redis 为判定主路径。
-2. 若平台提供 reply 字段，直接用。
+2. Redis 未命中（超过 3h / 缓存丢失）时，回查 `chatContext` 中 `role=assistant` 的 bot 出站行（`msgId` / `msgIdx`）。
 3. 弱启发式（可选，默认关）：短窗口内（如 120s）且内容明显接话 —— 易误伤，不作为主路径。
 
 **状态**：`chatSessionMeta` 或 Redis 记：
 
 - `lastBotReplyAt`、`lastBotMsgIds[]`（**近 3 小时全部出站 id**，Redis）
-- 接话成功后可刷新窗口，形成「短连环对话」；可用 `replyChainMax` / 时间窗防止无限 0.7 续聊。
+- 接话成功后刷新窗口，形成「短连环对话」。
 
 ### 5.4 Hybrid 流水线
 
 | 阶段                        | 内容                                               |
 | --------------------------- | -------------------------------------------------- | ------------------------------------------------------------------ |
 | H0 规则                     | 空/噪声/ignored/限流/CD → Never                    |
-| H1 动态概率                 | 0.1 或 0.7 抽样                                    |
+| H1 动态概率                 | 仅普通消息抽卡（回复 bot 已归 Must）               |
 | H2 风控门控（**最后配置**） | 自部署 **`Qwen3Guard-Stream-0.6B`**；短 JSON `noop | reply`；**Must 触发不经过门控**；每次返回 `noop` 必须记录（Mongo） |
 
 `noop`：彻底静默；无论 H2 是否启用，产生 `noop` 均需落库记录，**记录含当前上下文快照与用户信息**（groupOpenid、authorId、trigger、本轮输入、近期 history 等）。
@@ -195,7 +196,6 @@ effectiveP =
 | 参数                    | 冻结默认                                    |
 | ----------------------- | ------------------------------------------- |
 | `replyProbability`      | **0.1**                                     |
-| `replyToBotProbability` | **0.7**                                     |
 | `rateLimitPerSecond`    | **1**（可配置）                             |
 | `rateLimitPerMinute`    | **10**（可配置）                            |
 | `replyChainWindowSec`   | 120～300（非关键数值参照其余 bot 实现取值） |
@@ -230,7 +230,7 @@ Redis：限流 / 锁 / 短 CD / **bot 出站 msgId 缓存（近 3 小时全量�
     tags?: string[],          // smart_imagechat 风格标签，可选
     w?: number, h?: number,
   }[],
-  trigger: 'must_at' | 'must_prefix' | 'hybrid' | 'hybrid_reply_chain' | 'observe',
+  trigger: 'must_at' | 'must_prefix' | 'must_reply' | 'hybrid' | 'hybrid_reply_chain' | 'observe' | 'command',
   replied: boolean,           // 本条 user 是否触发了 bot 回复
   ignored?: boolean,          // 超长等：true 时不进模型
   ignoreReason?: string,      // e.g. 'max_user_chars'
@@ -599,7 +599,6 @@ interface BotChatbotConfig {
     adminOpenid?: string; // 最高管理员 openid；留空不启用特殊标记
 
     replyProbability: number; // 0.1
-    replyToBotProbability: number; // 0.7
     replyChainWindowSec?: number;
     decideMode: 'hybrid'; // H2 门控见下方 gate，noop 必记录
 
@@ -705,8 +704,8 @@ interface BotChatbotConfig {
 
 1. 仅 Plana 白名单（`group_openid`）产生 AI 闲聊。
 2. 指令优先，不与先导词抢（有 opts 不进 chatbot）；旧 `^chat` 路由已删除。
-3. `@`（`mentions.is_you`）与 `xxx␠...` 必回；`xxx` 无空格不触发先导词。
-4. 普通消息长期回复率约 **10%**；回复 bot 后窗口内约 **70%** 接话。
+3. `@`（`mentions.is_you`）与 `xxx␠...` 必回；`xxx` 无空格不触发先导词；**引用回复 bot 消息也必回**。
+4. 普通消息长期回复率约 **10%**；回复 bot 消息 **100% 必回**（仍受 1/s、10/min 硬顶）。
 5. 不回的消息仍在 Mongo 且可进上下文（非 ignored）；**bot 其余 @ 消息与回复也有 Mongo 记录**。
 6. 超长：`ignored:true`，无模型调用，原文不进 prompt。
 7. 压缩在「条数或 token」触达时由 **dpsk** 生成摘要。
@@ -728,7 +727,7 @@ interface BotChatbotConfig {
 
 1. `mustPrefixes` 最终列表（默认可先 `星奈` / 猫娘昵称）。
 2. `maxUserChars`、`workingContextTokens`、双条件具体数字（含 `compressTokenThreshold` ratio）——**非关键数值参照其余 bot 实现取值**。
-3. 接话窗口长度与是否允许 0.7 连续多轮（`replyChainWindowSec` / 链长上限）。
+3. 接话窗口长度（`replyChainWindowSec` / 链长上限）；回复 bot 已改为必回，不再有 0.7 续聊概率。
 4. MCP 具体 server 清单：**待部署时配置**（设置页 mcp.servers JSON 或 ai.json）。
 5. `emoji_like` 判定阈值、`stickerMaxBytes` / `stickerLibraryMax` 具体数值。
 6. 猫娘默认 prompt：**参照主流 chatbot 内置一版**，终稿可由运营在设置页覆盖。
@@ -740,7 +739,7 @@ interface BotChatbotConfig {
 
 | 风险                                           | 缓解                                                                                  |
 | ---------------------------------------------- | ------------------------------------------------------------------------------------- |
-| 0.7 接话连环刷屏                               | 窗口 + 群 RPM + 链长上限                                                              |
+| 回复 bot 必回连环刷屏                          | 群 RPM + 链长上限（`replyChainMax`）                                                  |
 | 全量 + 公共 observe token 涨                   | 双条件压缩 + working 窗口                                                             |
 | 先导词误伤                                     | 强制 `prefix + 空白`                                                                  |
 | MCP 滥用                                       | 白名单 + 默认关危险工具                                                               |
@@ -756,7 +755,7 @@ interface BotChatbotConfig {
 
 ## 18. 一句话结论
 
-> **PlanaBot 白名单群（`group_openid`，已全量）指令优先；否则观察写入 Mongo 公共历史（含未回与 bot 出站）；超长 ignored 落库；@（`is_you`）或「先导词+空格」必回；普通 0.1 / 回 bot 后 0.7；限流 1/s、10/min；猫娘人设可设置页改；dpsk 主回复与压缩；看图与表情打标统一用阿里云 `qwen3.7-plus`（独立密钥、多图批量）；自动抓取群聊图 → summary/tags 入库（默认 pending 人工审核，可编辑摘要）→ 通过后语义发送合适图片；nsfw 性格化拒答；所有发送必入 Mongo；可选 MCP（H2 风控最后配置）；无本地记忆文件。**
+> **PlanaBot 白名单群（`group_openid`，已全量）指令优先；否则观察写入 Mongo 公共历史（含未回与 bot 出站）；超长 ignored 落库；@（`is_you`）或「先导词+空格」或回复 bot 消息必回；普通消息 0.1 抽卡；限流 1/s、10/min；猫娘人设可设置页改；dpsk 主回复与压缩；看图与表情打标统一用阿里云 `qwen3.7-plus`（独立密钥、多图批量）；自动抓取群聊图 → summary/tags 入库（默认 pending 人工审核，可编辑摘要）→ 通过后语义发送合适图片；nsfw 性格化拒答；所有发送必入 Mongo；可选 MCP（H2 风控最后配置）；无本地记忆文件。**
 
 ---
 

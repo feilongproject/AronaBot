@@ -32,7 +32,9 @@ export function chatCollection<T extends ChatDoc = ChatDoc>(name: string): Colle
 export type ChatTrigger =
     | 'must_at'
     | 'must_prefix'
+    | 'must_reply'
     | 'hybrid'
+    /** @deprecated 旧版「回复 bot 后抽卡命中」标记；新数据回复 bot 归入 must_reply */
     | 'hybrid_reply_chain'
     | 'observe'
     | 'command';

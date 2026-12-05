@@ -1,5 +1,6 @@
 import { IMessageGROUP } from '../../libs/IMessageEx';
 import { ChatbotRuntimeConfig } from './config';
+import { CHAT_COLLECTION, aiDb, chatCollection } from './db';
 
 function escapeRegExp(s: string): string {
     return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -29,7 +30,7 @@ export function cleanContent(msg: IMessageGROUP, keepUserMentions = false): stri
 
 export interface MustResult {
     must: boolean;
-    trigger: 'must_at' | 'must_prefix' | null;
+    trigger: 'must_at' | 'must_prefix' | 'must_reply' | null;
     /** 剥离 @ / 先导词后的正文（先导词格式才剥离） */
     payload: string;
 }
@@ -38,6 +39,7 @@ export interface MustResult {
  * Must 判定（命中后忽略 Maybe 抽卡规则，直接回复）：
  * - 先导词：去 @ 后 trim，满足 `^prefix\s+`（prefix 后必须至少一个空白）
  * - @ 本 bot：mentions.is_you
+ * - 回复 bot 消息：异步判定见 isReplyToBotMsg（调用方补 must_reply）
  * 先导词优先于 @（同时存在时记为 must_prefix）。
  */
 export function detectMust(msg: IMessageGROUP, cfg: ChatbotRuntimeConfig): MustResult {
@@ -57,11 +59,26 @@ export function detectMust(msg: IMessageGROUP, cfg: ChatbotRuntimeConfig): MustR
     return { must: false, trigger: null, payload: aiCleaned };
 }
 
-/** 回复 bot 判定主路径：ref_msg_idx 关联 bot 出站 msgId（Redis 3h 缓存） */
+/**
+ * 回复 bot 判定主路径：ref_msg_idx 关联 bot 出站 msgId（Redis 3h 缓存）。
+ * Redis 未命中（超过 3h / 缓存丢失）时回查 chatContext 的 bot 出站行（role=assistant）。
+ */
 export async function isReplyToBotMsg(msg: IMessageGROUP): Promise<boolean> {
     const ref = msg.refs?.refMsgIdx;
     if (!ref) return false;
-    return !!(await redis.exists(`chat:out:msg:${ref}`).catch(() => 0));
+    if (await redis.exists(`chat:out:msg:${ref}`).catch(() => 0)) return true;
+
+    if (!aiDb()) return false;
+    const row = await chatCollection(CHAT_COLLECTION.context)
+        .findOne(
+            { groupOpenid: msg.group_openid, $or: [{ msgIdx: ref }, { msgId: ref }] },
+            { projection: { role: 1 } },
+        )
+        .catch((err) => {
+            log.error('isReplyToBotMsg chatContext failed', err);
+            return null;
+        });
+    return row?.role === 'assistant';
 }
 
 export interface ChainState {
@@ -121,12 +138,12 @@ export async function getReplyPity(
  * - 用当前累计 p 掷骰；命中则本条尝试回复（真正发出后再 reset）
  * - 未命中则 p += replyProbabilityStep（上限 1）
  * - 初始 p = replyProbability（默认 0.0005）
+ * 回复 bot 消息已在 Must 阶段直接放行，不会走到这里。
  */
 export async function rollMaybePity(
     msg: IMessageGROUP,
     cfg: ChatbotRuntimeConfig,
-): Promise<{ hit: boolean; p: number; isReplyToBot: boolean }> {
-    const isReplyToBot = await isReplyToBotMsg(msg);
+): Promise<{ hit: boolean; p: number }> {
     const base = clamp01(cfg.replyProbability);
     const step = Math.max(0, Number(cfg.replyProbabilityStep) || 0);
     const p = await getReplyPity(msg.group_openid, cfg);
@@ -139,7 +156,7 @@ export async function rollMaybePity(
         await redis.set(pityKey(msg.group_openid), String(next)).catch(() => {});
         if (devEnv) log.debug(`chatbot pity miss p=${p} → ${next}`);
     }
-    return { hit, p, isReplyToBot };
+    return { hit, p };
 }
 
 /** 成功发出消息后清空累计概率到初始值 */
