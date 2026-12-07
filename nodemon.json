@@ -4,15 +4,13 @@
         "node_modules/**/node_modules",
         "src/plugins/",
         "config/opts.ts",
-        "config/settings.json",
-        "config/settings.*.tmp",
-        "config/*.tmp"
+        "config/settings.json"
     ],
     "execMap": {
         "ts": "tsc"
     },
     "watch": [
-        "config/",
+        "config/*",
         "src/init.ts",
         "src/index.ts",
         "src/handlerSync.ts",

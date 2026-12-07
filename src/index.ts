@@ -79,7 +79,7 @@ init().then(() => {
                 eventId: data.eventId,
                 eventType: data.eventType,
                 msg: data.msg,
-            });
+            }).catch(() => {});
             return import('./eventRec').then((e) => e.eventRec(data));
         });
     }

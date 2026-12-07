@@ -6,10 +6,10 @@
     "scripts": {
         "dev:AronaBot": "clear && nodemon AronaBot",
         "dev:PlanaBot": "clear && nodemon PlanaBot",
-        "dev:TestBot": "clear && nodemon TestBot",
+        "dev:PushBot": "clear && nodemon PushBot",
         "start:AronaBot": "tsx -r dotenv/config src/index.ts AronaBot",
         "start:PlanaBot": "tsx -r dotenv/config src/index.ts PlanaBot",
-        "start:TestBot": "tsx -r dotenv/config src/index.ts TestBot",
+        "start:PushBot": "tsx -r dotenv/config src/index.ts PushBot",
         "test": "clear && nodemon --config nodemon.test.json",
         "hbUpdate": "tsx -r dotenv/config script/hbupdate.ts",
         "autoHBupdate": "tsx -r dotenv/config script/autoHBupdate.ts",
