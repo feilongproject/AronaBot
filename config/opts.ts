@@ -421,6 +421,13 @@ export default {
                 type: [MessageType.GROUP],
                 describe: '取消本群推特订阅（管理员）',
             },
+            twitterPushTypes: {
+                reg: /^\/?推特类型(\s+[\s\S]+)?$/,
+                fnc: 'twitterPushTypes',
+                type: [MessageType.GROUP],
+                channelAllows: ['all'],
+                describe: '查看/设置指定账号推送类型（原创/转推/引用/回复，管理员）',
+            },
             twitterProxy: {
                 reg: /^\/?推特代理(\s+[\s\S]+)?$/,
                 fnc: 'twitterProxy',

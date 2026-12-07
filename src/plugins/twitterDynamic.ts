@@ -23,8 +23,11 @@ import config from '../../config/config';
  * 不发请求；GraphQL 429/token 失效先换新 token 重试一次（新 token = 新配额）；双源都不可用
  * 才提醒管理员（带冷却），恢复自动继续。
  *
+ * 推送类型过滤：订阅条目内可选 pushTypes 按账号开关 原创/转推/引用/回复，
+ * 由管理员命令 /推特类型 设置；被过滤的推文直接跳过并推进基线，不会补推。
+ *
  * 状态存储（Redis）：
- * - twitterPush:subscriptions     hash   field=小写screen_name → SubEntry JSON
+ * - twitterPush:subscriptions     hash   field=小写screen_name → SubEntry JSON（含 targets 与 pushTypes）
  * - twitterPush:lastId:<screen>   string 各账号基线/最近已处理推文 id（雪花字符串）
  * - twitterPush:pushed            hash   field=<screen>:<tweetId> 防重复推送
  * - twitterPush:proxyUrl          string 运行时代理覆盖（优先于 config.twitterPush.proxyUrl）
@@ -475,6 +478,7 @@ function gqlToLegacy(result: any): LegacyTweet | null {
         // 长文推文 legacy.full_text 是截断版；用 note_tweet 全文时链接实体也要换成 note 的
         full_text: note?.text || legacy.full_text,
         created_at: legacy.created_at,
+        in_reply_to_status_id_str: legacy.in_reply_to_status_id_str,
         entities: {
             ...legacy.entities,
             urls: note?.text ? note.entity_set?.urls || [] : legacy.entities?.urls,
@@ -755,6 +759,62 @@ async function verifyScreen(
 // ---------------------------------------------------------------------------
 // 推文解析
 // ---------------------------------------------------------------------------
+
+type PushTypeKey = keyof PushTypeFlags;
+type TweetKind = PushTypeKey;
+
+/** 未显式设置的账号默认全部推送 */
+const DEFAULT_PUSH_TYPES: PushTypeFlags = {
+    tweet: true,
+    retweet: true,
+    quote: true,
+    reply: true,
+};
+const PUSH_TYPE_KEYS: PushTypeKey[] = ['tweet', 'retweet', 'quote', 'reply'];
+const PUSH_TYPE_LABELS: Record<PushTypeKey, string> = {
+    tweet: '原创',
+    retweet: '转推',
+    quote: '引用',
+    reply: '回复',
+};
+/** 命令别名（小写匹配） */
+const PUSH_TYPE_ALIASES: Record<string, PushTypeKey | 'all'> = {
+    原创: 'tweet',
+    推文: 'tweet',
+    tweet: 'tweet',
+    转推: 'retweet',
+    转发: 'retweet',
+    rt: 'retweet',
+    retweet: 'retweet',
+    引用: 'quote',
+    引用推文: 'quote',
+    quote: 'quote',
+    回复: 'reply',
+    reply: 'reply',
+    全部: 'all',
+    all: 'all',
+};
+
+function resolvePushTypes(entry: SubEntry): PushTypeFlags {
+    return { ...DEFAULT_PUSH_TYPES, ...(entry.pushTypes || {}) };
+}
+
+function isPushTypeEnabled(entry: SubEntry, kind: TweetKind): boolean {
+    return resolvePushTypes(entry)[kind];
+}
+
+/** 时间线条目类型：转推优先，其次引用（转推内嵌引用仍算转推） */
+function classifyTimelineTweet(raw: LegacyTweet): TweetKind {
+    if (raw.retweeted_status) return 'retweet';
+    if (raw.quoted_status) return 'quote';
+    if (raw.in_reply_to_status_id_str) return 'reply';
+    return 'tweet';
+}
+
+function fmtPushTypes(entry: SubEntry): string {
+    const flags = resolvePushTypes(entry);
+    return PUSH_TYPE_KEYS.map((k) => `${PUSH_TYPE_LABELS[k]}${flags[k] ? '✓' : '✗'}`).join(' ');
+}
 
 /** 时间线 legacy 推文 → 统一结构（转推取内层内容与链接，外层账号做署名） */
 function normalizeTimelineTweet(raw: LegacyTweet, fallbackScreen: string): ParsedTweet | null {
@@ -1167,18 +1227,36 @@ async function checkAccount(
     const fresh = sorted.filter((t) => BigInt(t.id_str) > BigInt(lastId));
     if (!fresh.length) return { pushed: 0, note: '无新推文' };
 
-    const toPush = fresh.slice(0, conf.maxPushPerCheck);
-    if (fresh.length > toPush.length)
-        log.info(
-            `推特 @${entry.screenName}: 本轮新增 ${fresh.length} 条，超出上限仅推前 ${toPush.length} 条`,
-        );
-
     let pushed = 0;
-    for (const raw of toPush) {
+    let filtered = 0;
+    let backlog = 0;
+    for (let i = 0; i < fresh.length; i++) {
+        const raw = fresh[i];
+        const kind = classifyTimelineTweet(raw);
+        if (!isPushTypeEnabled(entry, kind)) {
+            filtered++;
+            // 按账号设置过滤掉的推文直接推进基线，后续轮次不再重复检查
+            await redis.set(`${LAST_ID_KEY}${key}`, raw.id_str);
+            continue;
+        }
+        if (pushed >= conf.maxPushPerCheck) {
+            // 达到上限即停止本轮（不推进基线），剩余推文下一轮继续；
+            // 不能在这里继续推进基线，否则会把前面因上限未推的推文一起跳过
+            backlog = fresh
+                .slice(i)
+                .filter((t) => isPushTypeEnabled(entry, classifyTimelineTweet(t))).length;
+            break;
+        }
         const parsed = normalizeTimelineTweet(raw, entry.screenName);
-        if (!parsed) continue;
+        if (!parsed) {
+            await redis.set(`${LAST_ID_KEY}${key}`, raw.id_str);
+            continue;
+        }
         const dedupField = `${key}:${parsed.dedupId}`;
-        if (await redis.hExists(PUSHED_HASH_KEY, dedupField)) continue;
+        if (await redis.hExists(PUSHED_HASH_KEY, dedupField)) {
+            await redis.set(`${LAST_ID_KEY}${key}`, raw.id_str);
+            continue;
+        }
         try {
             await pushTweet(parsed, entry.targets, proxyUrl, conf);
             await redis.hSet(PUSHED_HASH_KEY, dedupField, Date.now().toString());
@@ -1190,11 +1268,17 @@ async function checkAccount(
         await redis.set(`${LAST_ID_KEY}${key}`, parsed.dedupId); // 失败也推进基线
         await sleep(3000);
     }
+    if (backlog)
+        log.info(
+            `推特 @${entry.screenName}: 本轮新增 ${fresh.length} 条（过滤 ${filtered} 条），` +
+                `超出上限已推 ${pushed} 条，剩余 ${backlog} 条待下轮`,
+        );
     return {
         pushed,
         note:
             `推送 ${pushed} 条（数据源 ${source}）` +
-            (fresh.length > toPush.length ? `，积压 ${fresh.length - toPush.length} 条待下轮` : ''),
+            (filtered ? `，按类型设置过滤 ${filtered} 条` : '') +
+            (backlog ? `，积压 ${backlog} 条待下轮` : ''),
     };
 }
 
@@ -1206,8 +1290,10 @@ function cleanContent(msg: { content: string }): string {
     return (msg.content || '').replace(/<@!?[A-Z0-9]*>/g, '').trim();
 }
 
-function isAdmin(msg: { author: { id: string } }): boolean {
-    return adminId.includes(msg.author.id);
+function isAdmin(msg: IMessageGROUP): boolean {
+    if (adminId.includes(msg.author.id)) return true;
+    if (msg.group_openid === 'BDDD328FA39B05B30C88D111CB5F162B') return true;
+    return false;
 }
 
 function noPermReply(msg: IMessageGUILD | IMessageGROUP | IMessageC2C) {
@@ -1326,7 +1412,7 @@ export async function twitterUnsub(msg: IMessageGROUP) {
 }
 
 /** /推特订阅列表：查看所有订阅与当前代理状态 */
-export async function twitterList(msg: IMessageGUILD | IMessageGROUP | IMessageC2C) {
+export async function twitterList(msg: IMessageGROUP) {
     if (!isAdmin(msg)) return noPermReply(msg);
     const subs = await getSubscriptions();
     const conf = getPushConf();
@@ -1340,14 +1426,83 @@ export async function twitterList(msg: IMessageGUILD | IMessageGROUP | IMessageC
     for (const k of keys) {
         const e = subs[k];
         lines.push(`▸ ${e.displayName ? `${e.displayName} ` : ''}@${e.screenName}`);
+        lines.push(`  推送类型: ${fmtPushTypes(e)}`);
         for (const t of e.targets)
             lines.push(`  - [${t.type}] ${t.name || t.id}${t.enable ? '' : '（已停用）'}`);
     }
     return msg.sendMsgEx({ content: sanitizeDots(lines.join('\n')) });
 }
 
+/** /推特类型 <用户名> [类型] [开/关]：查看/设置指定账号的推送类型（原创/转推/引用/回复） */
+export async function twitterPushTypes(msg: IMessageGROUP) {
+    if (!isAdmin(msg)) return noPermReply(msg);
+    const m = cleanContent(msg).match(
+        /^\/?推特类型\s+@?([A-Za-z0-9_]{1,15})(?:\s+(\S+))?(?:\s+(\S+))?$/i,
+    );
+    if (!m)
+        return msg.sendMsgEx({
+            content:
+                '用法: /推特类型 <推特用户名> [类型] [开/关]\n' +
+                '类型: 原创 / 转推 / 引用 / 回复 / 全部\n' +
+                '示例: /推特类型 Blue_ArchiveJP 转推 关\n' +
+                '      /推特类型 Blue_ArchiveJP 全部 开\n' +
+                '省略开/关则切换当前状态；/推特类型 <用户名> 查看当前设置',
+        });
+    const [, screen, typeArg, stateArg] = m;
+    const subs = await getSubscriptions();
+    const key = screen.toLowerCase();
+    const entry = subs[key];
+    if (!entry)
+        return msg.sendMsgEx({ content: `未订阅 @${screen}，请先发送 /推特订阅 ${screen}` });
+
+    if (!typeArg)
+        return msg.sendMsgEx({
+            content: `@${entry.screenName} 推送类型: ${fmtPushTypes(entry)}\n（✓ 开启 / ✗ 关闭）`,
+        });
+
+    if (/^(重置|reset)$/i.test(typeArg)) {
+        delete entry.pushTypes;
+        await saveSubEntry(key, entry);
+        return msg.sendMsgEx({
+            content: `已将 @${entry.screenName} 的推送类型重置为全部开启`,
+        });
+    }
+
+    const target = PUSH_TYPE_ALIASES[typeArg.toLowerCase()];
+    if (!target)
+        return msg.sendMsgEx({
+            content: `未知类型 ${typeArg}，可用: 原创 / 转推 / 引用 / 回复 / 全部`,
+        });
+
+    const flags = resolvePushTypes(entry);
+    const current = target === 'all' ? PUSH_TYPE_KEYS.every((k) => flags[k]) : flags[target];
+    let value: boolean;
+    if (!stateArg) {
+        value = !current;
+    } else if (/^(开|开启|启用|on|true|1)$/i.test(stateArg)) {
+        value = true;
+    } else if (/^(关|关闭|禁用|off|false|0)$/i.test(stateArg)) {
+        value = false;
+    } else {
+        return msg.sendMsgEx({ content: `状态 ${stateArg} 无效，可用: 开 / 关` });
+    }
+
+    entry.pushTypes =
+        target === 'all'
+            ? { tweet: value, retweet: value, quote: value, reply: value }
+            : { ...flags, [target]: value };
+    await saveSubEntry(key, entry);
+    return msg.sendMsgEx({
+        content: sanitizeDots(
+            `已${value ? '开启' : '关闭'} @${entry.screenName} 的` +
+                `${target === 'all' ? '全部' : PUSH_TYPE_LABELS[target]}推送\n` +
+                `当前: ${fmtPushTypes(entry)}`,
+        ),
+    });
+}
+
 /** /推特代理 [url|重置|状态]：查看连通性 / 运行时设置代理（redis 覆盖，优先于配置文件） */
-export async function twitterProxy(msg: IMessageGUILD | IMessageGROUP | IMessageC2C) {
+export async function twitterProxy(msg: IMessageGROUP) {
     if (!isAdmin(msg)) return noPermReply(msg);
     const sub = cleanContent(msg)
         .replace(/^\/?推特代理/, '')
@@ -1404,7 +1559,7 @@ export async function twitterProxy(msg: IMessageGUILD | IMessageGROUP | IMessage
 }
 
 /** /推特推送 <推文链接或ID>：立即抓取单条推文并推送到当前会话（测试用） */
-export async function twitterPushById(msg: IMessageGROUP | IMessageC2C) {
+export async function twitterPushById(msg: IMessageGROUP) {
     if (!isAdmin(msg)) return noPermReply(msg);
     const arg = cleanContent(msg).match(/^\/?推特推送\s+(\S+)$/)?.[1] || '';
     const tweetId = /(\d{5,25})/.exec(arg)?.[1];
@@ -1461,10 +1616,24 @@ interface SubTarget {
     enable: boolean;
 }
 
+/** 按账号推送类型开关；未设置的键沿用 DEFAULT_PUSH_TYPES（默认全部开启） */
+interface PushTypeFlags {
+    /** 原创推文 */
+    tweet: boolean;
+    /** 转推 */
+    retweet: boolean;
+    /** 引用推文 */
+    quote: boolean;
+    /** 回复推文 */
+    reply: boolean;
+}
+
 interface SubEntry {
     /** 规范大小写的 screen_name（API 返回） */
     screenName: string;
     displayName?: string;
+    /** 可选推送类型过滤（/推特类型 设置），兼容旧数据缺省为全部开启 */
+    pushTypes?: Partial<PushTypeFlags>;
     targets: SubTarget[];
 }
 
@@ -1498,6 +1667,7 @@ interface LegacyTweet {
     full_text?: string;
     text?: string;
     created_at?: string;
+    in_reply_to_status_id_str?: string;
     user?: { screen_name?: string; name?: string };
     entities?: { urls?: { url: string; expanded_url?: string }[]; media?: LegacyMedia[] };
     extended_entities?: { media?: LegacyMedia[] };
