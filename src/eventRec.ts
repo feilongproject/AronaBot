@@ -113,7 +113,7 @@ async function executeChat(msg: IMessageGROUP | IMessageC2C) {
             }
         }
         if (await isBan(msg)) return;
-        if (global.devEnv) log.debug(`${_path}/src/plugins/${opts.path}:${opts.fnc}`);
+        if (global.devEnv) log.debug(`${_path}/src/plugins/${opts.path}.ts:${opts.fnc}`);
 
         const plugin = await import(`./plugins/${opts.path}.ts`);
         if (typeof plugin[opts.fnc] != 'function')
