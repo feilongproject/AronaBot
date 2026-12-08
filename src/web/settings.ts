@@ -20,6 +20,51 @@ import { testChatbotApi, type AIApiTestKind } from './aiApiTest';
 
 const STICKER_STATUSES = new Set(['pending', 'ready', 'hidden', 'rejected']);
 
+/** 推特推送 Redis 运行时配置（键名与 plugins/twitterDynamic.ts 保持一致） */
+const TWITTER_SUB_HASH_KEY = 'twitterPush:subscriptions';
+const TWITTER_PROXY_OVERRIDE_KEY = 'twitterPush:proxyUrl';
+const TWITTER_PUSH_TYPE_KEYS = ['tweet', 'retweet', 'quote', 'reply'] as const;
+
+type TwitterPushTypeKey = (typeof TWITTER_PUSH_TYPE_KEYS)[number];
+type TwitterPushTypes = Record<TwitterPushTypeKey, boolean>;
+
+interface TwitterSubTargetShape {
+    type?: string;
+    id?: string;
+    name?: string;
+    enable?: boolean;
+}
+
+interface TwitterSubEntryShape {
+    screenName?: string;
+    displayName?: string;
+    pushTypes?: Partial<TwitterPushTypes>;
+    targets?: TwitterSubTargetShape[];
+}
+
+function twitterRedisClient() {
+    return typeof global.redis === 'undefined' ? null : global.redis;
+}
+
+/** 未设置的推送类型默认开启（与命令端一致） */
+function resolveTwitterPushTypes(src?: Partial<TwitterPushTypes>): TwitterPushTypes {
+    return {
+        tweet: typeof src?.tweet === 'boolean' ? src.tweet : true,
+        retweet: typeof src?.retweet === 'boolean' ? src.retweet : true,
+        quote: typeof src?.quote === 'boolean' ? src.quote : true,
+        reply: typeof src?.reply === 'boolean' ? src.reply : true,
+    };
+}
+
+function parseTwitterSubEntry(text: string): TwitterSubEntryShape | null {
+    try {
+        const entry = JSON.parse(text) as TwitterSubEntryShape;
+        return entry && typeof entry === 'object' ? entry : null;
+    } catch {
+        return null;
+    }
+}
+
 /** 删除 COS 对象（回调风格封装为 Promise） */
 function cosDeleteObject(key: string): Promise<unknown> {
     return new Promise((resolve, reject) => {
@@ -243,6 +288,7 @@ function sendFile(ctx: Context, filePath: string): boolean {
  *       POST /api/settings/config
  *       GET/PUT/POST /api/settings/ai
  *       POST /api/settings/ai/test   chatbot 对话 / 看图 / 联网搜索 API 连通测试
+ *       GET/PUT /api/settings/twitter/redis   推特推送 Redis 运行时配置
  *       GET  /api/settings/galleries          群命名图库概览（按群聚合）
  *       GET  /api/settings/galleries/images   群命名图库分页图片列表
  */
@@ -372,6 +418,141 @@ export function registerSettingsRoutes(router: Router): void {
         } catch (err) {
             ctx.status = 500;
             ctx.body = { message: `API 测试失败: ${(err as Error).message}` };
+        }
+    });
+
+    // —— 推特推送 Redis 运行时配置（订阅、账号推送类型、运行时代理）——
+    router.get('/api/settings/twitter/redis', async (ctx) => {
+        if (!requireSettingsAuth(ctx)) return;
+        const redis = twitterRedisClient();
+        if (!redis) {
+            ctx.status = 503;
+            ctx.body = { message: 'Redis 未连接，推特推送配置不可用' };
+            return;
+        }
+        try {
+            const [raw, proxyOverride] = await Promise.all([
+                redis.hGetAll(TWITTER_SUB_HASH_KEY),
+                redis.get(TWITTER_PROXY_OVERRIDE_KEY),
+            ]);
+            const accounts: {
+                key: string;
+                screenName: string;
+                displayName: string;
+                pushTypes: TwitterPushTypes;
+                targets: { type: string; id: string; name: string; enable: boolean }[];
+            }[] = [];
+            for (const [key, text] of Object.entries(raw || {})) {
+                const entry = parseTwitterSubEntry(text);
+                if (!entry) continue;
+                accounts.push({
+                    key,
+                    screenName: entry.screenName || key,
+                    displayName: entry.displayName || '',
+                    pushTypes: resolveTwitterPushTypes(entry.pushTypes),
+                    targets: (entry.targets || []).map((t) => ({
+                        type: t.type || '',
+                        id: t.id || '',
+                        name: t.name || t.id || '',
+                        enable: t.enable !== false,
+                    })),
+                });
+            }
+            accounts.sort((a, b) => a.screenName.localeCompare(b.screenName));
+            ctx.body = { ok: true, proxyOverride: proxyOverride || '', accounts };
+        } catch (err) {
+            ctx.status = 500;
+            ctx.body = { message: `读取推特推送 Redis 配置失败: ${(err as Error).message}` };
+        }
+    });
+
+    router.put('/api/settings/twitter/redis', async (ctx) => {
+        if (!requireSettingsAuth(ctx)) return;
+        const redis = twitterRedisClient();
+        if (!redis) {
+            ctx.status = 503;
+            ctx.body = { message: 'Redis 未连接，推特推送配置不可用' };
+            return;
+        }
+        const body = (ctx.request.body || {}) as {
+            proxyOverride?: unknown;
+            accounts?: unknown;
+        };
+
+        let proxyAction: 'keep' | 'set' | 'clear' = 'keep';
+        let proxyUrl = '';
+        if (body.proxyOverride !== undefined) {
+            if (body.proxyOverride === null || body.proxyOverride === '') {
+                proxyAction = 'clear';
+            } else if (typeof body.proxyOverride === 'string') {
+                proxyUrl = body.proxyOverride.trim();
+                if (!proxyUrl) {
+                    proxyAction = 'clear';
+                } else {
+                    try {
+                        const u = new URL(proxyUrl);
+                        if (u.protocol !== 'http:' && u.protocol !== 'https:')
+                            throw new Error('protocol');
+                    } catch {
+                        ctx.status = 400;
+                        ctx.body = { message: '运行时代理仅支持 http/https URL' };
+                        return;
+                    }
+                    proxyAction = 'set';
+                }
+            } else {
+                ctx.status = 400;
+                ctx.body = { message: 'proxyOverride 必须是字符串或 null' };
+                return;
+            }
+        }
+
+        const updates: { key: string; pushTypes: TwitterPushTypes }[] = [];
+        if (Array.isArray(body.accounts)) {
+            for (const item of body.accounts) {
+                if (!item || typeof item !== 'object') continue;
+                const key = String((item as { key?: unknown }).key || '')
+                    .trim()
+                    .toLowerCase();
+                const types = (item as { pushTypes?: unknown }).pushTypes;
+                if (!key || !types || typeof types !== 'object') continue;
+                updates.push({
+                    key,
+                    pushTypes: resolveTwitterPushTypes(types as Partial<TwitterPushTypes>),
+                });
+            }
+        }
+
+        try {
+            let updated = 0;
+            for (const item of updates) {
+                const text = await redis.hGet(TWITTER_SUB_HASH_KEY, item.key);
+                if (!text) continue;
+                const entry = parseTwitterSubEntry(text);
+                if (!entry) continue;
+                // 全部开启时删除字段，保持订阅数据精简（读取端缺省即全开）
+                if (TWITTER_PUSH_TYPE_KEYS.every((k) => item.pushTypes[k])) delete entry.pushTypes;
+                else entry.pushTypes = item.pushTypes;
+                await redis.hSet(TWITTER_SUB_HASH_KEY, item.key, JSON.stringify(entry));
+                updated++;
+            }
+            if (proxyAction === 'clear') await redis.del(TWITTER_PROXY_OVERRIDE_KEY);
+            else if (proxyAction === 'set') await redis.set(TWITTER_PROXY_OVERRIDE_KEY, proxyUrl);
+            ctx.body = {
+                ok: true,
+                updated,
+                proxyAction,
+                message:
+                    `已保存推特推送 Redis 配置（账号 ${updated} 个` +
+                    (proxyAction === 'set'
+                        ? '，运行时代理已更新）'
+                        : proxyAction === 'clear'
+                          ? '，运行时代理覆盖已清除）'
+                          : '）'),
+            };
+        } catch (err) {
+            ctx.status = 500;
+            ctx.body = { message: `保存推特推送 Redis 配置失败: ${(err as Error).message}` };
         }
     });
 

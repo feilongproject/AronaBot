@@ -350,3 +350,39 @@ export function schemaDescription(
 
     return typeof node?.description === 'string' ? node.description : '';
 }
+
+/** 推特推送 Redis 运行时配置（订阅账号 + 账号推送类型 + 运行时代理） */
+export type TwitterPushTypes = {
+    tweet: boolean;
+    retweet: boolean;
+    quote: boolean;
+    reply: boolean;
+};
+
+export type TwitterRedisAccount = {
+    key: string;
+    screenName: string;
+    displayName: string;
+    pushTypes: TwitterPushTypes;
+    targets: { type: string; id: string; name: string; enable: boolean }[];
+};
+
+export type TwitterRedisResponse = {
+    ok: boolean;
+    proxyOverride: string;
+    accounts: TwitterRedisAccount[];
+};
+
+export function fetchTwitterRedis() {
+    return request<TwitterRedisResponse>('/api/settings/twitter/redis');
+}
+
+export function saveTwitterRedis(data: {
+    proxyOverride: string;
+    accounts: { key: string; pushTypes: TwitterPushTypes }[];
+}) {
+    return request<{ ok: boolean; updated: number; proxyAction: string; message?: string }>(
+        '/api/settings/twitter/redis',
+        { method: 'PUT', body: JSON.stringify(data) },
+    );
+}

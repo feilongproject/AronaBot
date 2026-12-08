@@ -146,7 +146,7 @@
         },
         "twitterPush": {
             "type": "object",
-            "description": "推特(X)动态订阅推送（syndication 免登录数据源，经代理访问；订阅由 /推特订阅 命令管理，存 Redis）",
+            "description": "推特(X)动态订阅推送（GraphQL 主源 + syndication 备源，经代理访问；可在本页配置抓取与推送参数，订阅关系由 /推特订阅 命令管理，存 Redis）",
             "properties": {
                 "enable": {
                     "type": "boolean",

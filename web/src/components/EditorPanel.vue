@@ -5,6 +5,7 @@ import BotEditor, { type BotConfigModel } from './BotEditor.vue';
 import AIConfigEditor from './AIConfigEditor.vue';
 import StickerLibrary from './StickerLibrary.vue';
 import GroupGallery from './GroupGallery.vue';
+import TwitterRedisPanel from './TwitterRedisPanel.vue';
 import Field from './fields/Field.vue';
 import TextInput from './fields/TextInput.vue';
 import NumberInput from './fields/NumberInput.vue';
@@ -35,6 +36,7 @@ const SECTIONS = [
     { id: 'baiduCensoring', label: '百度审核', desc: '内容安全' },
     { id: 'groupPush', label: '群推送', desc: 'groupPush 接口' },
     { id: 'onebot', label: 'OneBot', desc: 'llob / OneBot 路径' },
+    { id: 'twitterPush', label: '推特推送', desc: '推特(X)动态订阅与抓取' },
     { id: 'hotLoad', label: '热加载', desc: '热更新模块列表' },
     { id: 'advanced', label: '高级 / JSON', desc: 'initConfig、Schema 与整文件 JSON' },
 ] as const;
@@ -63,6 +65,20 @@ const config = reactive<AnyConfig>({
     cos: { SecretId: '', SecretKey: '', Bucket: '', Region: '' },
     groupPush: { url: '', authKey: '', appId: '', llobKey: '' },
     onebot: { baseUrl: '', localUploadPath: '', remoteUploadPath: '' },
+    twitterPush: {
+        enable: false,
+        proxyUrl: '',
+        maxPushPerCheck: 3,
+        maxImagesPerTweet: 4,
+        pushVideo: false,
+        sourceBaseUrl: '',
+        apiBaseUrl: '',
+        userTweetsQueryId: '',
+        userByScreenNameQueryId: '',
+        notifyCooldownMin: 60,
+        requestTimeout: 15000,
+        cookies: '',
+    },
     sms: {
         AccessKey: { AccessKeyId: '', AccessKeySecret: '' },
         sendInfo: { phone: 0, sign: '', template: '' },
@@ -277,6 +293,23 @@ function normalizeConfig(src: AnyConfig): AnyConfig {
         localUploadPath: '',
         remoteUploadPath: '',
         ...(c.onebot || {}),
+    };
+
+    const twitterSrc = c.twitterPush && typeof c.twitterPush === 'object' ? c.twitterPush : {};
+    c.twitterPush = {
+        enable: false,
+        proxyUrl: '',
+        maxPushPerCheck: 3,
+        maxImagesPerTweet: 4,
+        pushVideo: false,
+        sourceBaseUrl: '',
+        apiBaseUrl: '',
+        userTweetsQueryId: '',
+        userByScreenNameQueryId: '',
+        notifyCooldownMin: 60,
+        requestTimeout: 15000,
+        cookies: '',
+        ...twitterSrc,
     };
 
     const smsSrc = c.sms && typeof c.sms === 'object' ? c.sms : {};
@@ -1153,6 +1186,200 @@ onMounted(() => {
                             <TextInput v-model="config.onebot.remoteUploadPath" mono />
                         </Field>
                     </div>
+                </template>
+
+                <!-- twitterPush -->
+                <template v-else-if="activeSection === 'twitterPush'">
+                    <header>
+                        <h2 class="text-lg font-semibold text-slate-100">推特推送 Twitter / X</h2>
+                        <p class="mt-1 text-sm text-slate-500">
+                            {{
+                                fieldDesc(
+                                    'twitterPush',
+                                    '动态订阅推送的抓取、代理与推送行为；订阅关系与账号推送类型仍由命令管理。',
+                                )
+                            }}
+                        </p>
+                    </header>
+                    <Field
+                        label="enable"
+                        :hint="
+                            fieldDesc(
+                                'twitterPush.enable',
+                                '总开关（定时检查与推送）；命令不受此开关限制',
+                            )
+                        "
+                    >
+                        <BoolInput v-model="config.twitterPush.enable" label="启用推特动态推送" />
+                    </Field>
+                    <div class="grid gap-4 sm:grid-cols-2">
+                        <Field
+                            label="proxyUrl"
+                            class="sm:col-span-2"
+                            :hint="
+                                fieldDesc(
+                                    'twitterPush.proxyUrl',
+                                    'HTTP(S) 代理 URL，如 http://127.0.0.1:10809；留空=直连；运行时 /推特代理 设置优先',
+                                )
+                            "
+                        >
+                            <TextInput
+                                v-model="config.twitterPush.proxyUrl"
+                                placeholder="http://127.0.0.1:10809"
+                                mono
+                            />
+                        </Field>
+                        <Field
+                            label="maxPushPerCheck"
+                            :hint="
+                                fieldDesc(
+                                    'twitterPush.maxPushPerCheck',
+                                    '每轮检查单账号最多补推条数（防刷屏），默认 3',
+                                )
+                            "
+                        >
+                            <NumberInput
+                                v-model="config.twitterPush.maxPushPerCheck"
+                                :min="1"
+                                integer
+                            />
+                        </Field>
+                        <Field
+                            label="maxImagesPerTweet"
+                            :hint="
+                                fieldDesc(
+                                    'twitterPush.maxImagesPerTweet',
+                                    '单条推文最多发送图片数，默认 4',
+                                )
+                            "
+                        >
+                            <NumberInput
+                                v-model="config.twitterPush.maxImagesPerTweet"
+                                :min="0"
+                                integer
+                            />
+                        </Field>
+                        <Field
+                            label="pushVideo"
+                            :hint="
+                                fieldDesc(
+                                    'twitterPush.pushVideo',
+                                    '是否下载并推送视频文件（超 50MB 跳过）；默认仅发链接',
+                                )
+                            "
+                        >
+                            <BoolInput
+                                v-model="config.twitterPush.pushVideo"
+                                label="推送视频文件"
+                            />
+                        </Field>
+                        <Field
+                            label="notifyCooldownMin"
+                            :hint="
+                                fieldDesc(
+                                    'twitterPush.notifyCooldownMin',
+                                    '同类故障（代理不可用/数据源失败）提醒冷却分钟数，默认 60',
+                                )
+                            "
+                        >
+                            <NumberInput
+                                v-model="config.twitterPush.notifyCooldownMin"
+                                :min="1"
+                                integer
+                            />
+                        </Field>
+                        <Field
+                            label="requestTimeout"
+                            :hint="
+                                fieldDesc(
+                                    'twitterPush.requestTimeout',
+                                    '代理/数据源单次请求超时（毫秒），默认 15000',
+                                )
+                            "
+                        >
+                            <NumberInput
+                                v-model="config.twitterPush.requestTimeout"
+                                :min="3000"
+                                :step="1000"
+                                integer
+                            />
+                        </Field>
+                        <Field
+                            label="sourceBaseUrl"
+                            :hint="
+                                fieldDesc(
+                                    'twitterPush.sourceBaseUrl',
+                                    'syndication 备源基础 URL；留空=官方 https://syndication.twitter.com',
+                                )
+                            "
+                        >
+                            <TextInput
+                                v-model="config.twitterPush.sourceBaseUrl"
+                                placeholder="https://syndication.twitter.com"
+                                mono
+                            />
+                        </Field>
+                        <Field
+                            label="apiBaseUrl"
+                            :hint="
+                                fieldDesc(
+                                    'twitterPush.apiBaseUrl',
+                                    'GraphQL 主源基础 URL；留空=官方 https://api.twitter.com',
+                                )
+                            "
+                        >
+                            <TextInput
+                                v-model="config.twitterPush.apiBaseUrl"
+                                placeholder="https://api.twitter.com"
+                                mono
+                            />
+                        </Field>
+                        <Field
+                            label="userTweetsQueryId"
+                            :hint="
+                                fieldDesc(
+                                    'twitterPush.userTweetsQueryId',
+                                    'UserTweets queryId 覆盖；Twitter 改版导致 404 时可热修；留空=内置值',
+                                )
+                            "
+                        >
+                            <TextInput v-model="config.twitterPush.userTweetsQueryId" mono />
+                        </Field>
+                        <Field
+                            label="userByScreenNameQueryId"
+                            :hint="
+                                fieldDesc(
+                                    'twitterPush.userByScreenNameQueryId',
+                                    'UserByScreenName queryId 覆盖；留空=内置值',
+                                )
+                            "
+                        >
+                            <TextInput v-model="config.twitterPush.userByScreenNameQueryId" mono />
+                        </Field>
+                        <Field
+                            label="cookies"
+                            class="sm:col-span-2"
+                            :hint="
+                                fieldDesc(
+                                    'twitterPush.cookies',
+                                    'Twitter 登录 Cookie（auth_token=...; ct0=...）；部分账号推文页对未登录访客不可见',
+                                )
+                            "
+                        >
+                            <TextareaInput
+                                v-model="config.twitterPush.cookies"
+                                :rows="5"
+                                mono
+                                placeholder="auth_token=...; ct0=..."
+                            />
+                        </Field>
+                    </div>
+                    <TwitterRedisPanel />
+                    <p class="text-xs leading-relaxed text-slate-500">
+                        订阅目标的新增/移除仍由
+                        <code class="text-sky-300/90">/推特订阅</code> 命令管理；上方 Redis
+                        面板可直接调整已订阅账号的推送类型与运行时代理。
+                    </p>
                 </template>
 
                 <!-- hotLoad -->
